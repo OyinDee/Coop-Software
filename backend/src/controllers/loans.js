@@ -1,5 +1,6 @@
 const db = require('../db');
 const { propagateMemberBalances } = require('../utils/propagateBalances');
+const { rebuildMemberLoans } = require('../utils/loanAllocation');
 
 // Helper: recalculate loan_ledger_bal and loan_int_cf from existing monthly_trans values
 async function recalcLoanTrans(client, member_id, month, year) {
@@ -163,6 +164,10 @@ async function createLoan(req, res) {
     // Propagate running balances forward from the issued month through all subsequent months
     await propagateMemberBalances(client, member_id, issuedMonth, issuedYear);
 
+    // Re-derive every loan from the ledger so a backdated issue lands on the
+    // right months and existing repayments are not left on the wrong loan.
+    await rebuildMemberLoans(client, member_id);
+
     await client.query('COMMIT');
     res.status(201).json({ loan: result.rows[0] });
   } catch (err) {
@@ -206,8 +211,9 @@ async function deleteLoan(req, res) {
     const oldPrincipal = parseFloat(old.principal);
     const oldTotalInterest = parseFloat(old.total_interest) || 0;
 
-    // FIX #3: Use consistent UTC timezone handling
-    const issuedDate  = old.date_issued ? new Date(old.date_issued) : new Date();
+    // date_issued is stored at 23:00 UTC on the last day of the previous month
+    // (midnight Africa/Lagos); shift forward one hour before reading the month.
+    const issuedDate  = old.date_issued ? new Date(new Date(old.date_issued).getTime() + 60 * 60 * 1000) : new Date();
     const issuedMonth = issuedDate.getUTCMonth() + 1;
     const issuedYear  = issuedDate.getUTCFullYear();
 
@@ -231,6 +237,10 @@ async function deleteLoan(req, res) {
 
     // Recalculate loan_ledger_bal and loan_int_cf
     await recalcLoanTrans(client, old.member_id, issuedMonth, issuedYear);
+
+    // Re-derive the remaining loans and carry the corrected balance forward.
+    await rebuildMemberLoans(client, old.member_id);
+    await propagateMemberBalances(client, old.member_id, issuedMonth, issuedYear);
 
     await client.query('COMMIT');
     res.json({ message: 'Deleted' });
@@ -330,10 +340,12 @@ async function addRepayment(req, res) {
     `, [newBalance, newInterestPaid, newMonthsPaid, newMonthsRemaining, finalStatus, id]);
 
     // FIX #10: Record repayment in loan_repayments table
+    // A repayment entered against a named loan is pinned there, so give it a
+    // non-auto description that the ledger rebuild will preserve.
     await client.query(`
       INSERT INTO loan_repayments (loan_id, member_id, principal_paid, interest_paid, month, year, description, is_bank)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-    `, [id, loan.member_id, principalAmount, interestAmount, repMonth, repYear, description || null, is_bank || false]);
+    `, [id, loan.member_id, principalAmount, interestAmount, repMonth, repYear, description || 'Manual Repayment', is_bank || false]);
 
     const principalKey = is_bank ? 'loan_repayment_bank' : 'loan_repayment';
     const interestKey = is_bank ? 'loan_int_paid_bank' : 'loan_int_paid';
@@ -362,6 +374,9 @@ async function addRepayment(req, res) {
 
     // Propagate balances forward to subsequent months
     await propagateMemberBalances(client, loan.member_id, repMonth, repYear);
+
+    // Keep the rest of the member's loans consistent with the ledger.
+    await rebuildMemberLoans(client, loan.member_id);
 
     await client.query('COMMIT');
     res.json({ message: 'Repayment recorded', newBalance, newStatus: finalStatus });

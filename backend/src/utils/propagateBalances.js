@@ -11,21 +11,14 @@ const db = require('../db');
  * @param {number} fromYear - Year to start propagation
  */
 async function propagateMemberBalances(client, memberId, fromMonth, fromYear) {
-  // 1. Fetch all monthly_trans for this member from (fromYear, fromMonth) onward,
-  //    PLUS the previous month so we can get carry-forward starting values.
-  const prevMonth = fromMonth === 1 ? 12 : fromMonth - 1;
-  const prevYear  = fromMonth === 1 ? fromYear - 1 : fromYear;
-
+  // 1. Fetch all monthly_trans for this member from (fromYear, fromMonth) onward.
   const allRes = await client.query(`
     SELECT year, month, column_key, amount
     FROM monthly_trans
     WHERE member_id = $1
-      AND (
-        (year = $2 AND month = $3)
-        OR (year > $4 OR (year = $4 AND month >= $5))
-      )
+      AND (year > $2 OR (year = $2 AND month >= $3))
     ORDER BY year ASC, month ASC
-  `, [memberId, prevYear, prevMonth, fromYear, fromMonth]);
+  `, [memberId, fromYear, fromMonth]);
 
   // Organise into { "YYYY-MM": { column_key: amount } }
   const byPeriod = {};
@@ -40,25 +33,37 @@ async function propagateMemberBalances(client, memberId, fromMonth, fromYear) {
 
   if (periods.length === 0) return;
 
-  // 2. Extract carry-forward from the previous month (if it exists in our result set)
-  let carrySavings = 0, carryLoan = 0, carryInt = 0, carryComm = 0;
+  // 2. Extract carry-forward from the latest month BEFORE the start month.
+  //    Using the latest available month (not strictly the calendar month before)
+  //    keeps balances intact when months are missing or a backdated row is created.
+  const beforeRes = await client.query(`
+    SELECT column_key, amount
+    FROM monthly_trans
+    WHERE member_id = $1
+      AND (year < $2 OR (year = $2 AND month < $3))
+      AND column_key IN ('savings_cf','savings_bf','loan_ledger_bal','loan_bal_bf',
+                         'loan_int_cf','loan_int_bf','comm_bal_cf','comm_bal_bf')
+      AND (year, month) = (
+        SELECT year, month FROM monthly_trans
+        WHERE member_id = $1 AND (year < $2 OR (year = $2 AND month < $3))
+        ORDER BY year DESC, month DESC LIMIT 1
+      )
+  `, [memberId, fromYear, fromMonth]);
 
-  const prevKey = `${prevYear}-${String(prevMonth).padStart(2, '0')}`;
-  if (byPeriod[prevKey]) {
-    const d = byPeriod[prevKey].data;
-    carrySavings = d.savings_cf  ?? d.savings_bf  ?? 0;
-    carryLoan    = d.loan_ledger_bal ?? d.loan_bal_bf ?? 0;
-    carryInt     = d.loan_int_cf ?? d.loan_int_bf ?? 0;
-    carryComm    = d.comm_bal_cf ?? d.comm_bal_bf ?? 0;
+  let carrySavings = 0, carryLoan = 0, carryInt = 0, carryComm = 0;
+  const before = {};
+  for (const r of beforeRes.rows) before[r.column_key] = parseFloat(r.amount) || 0;
+  if (beforeRes.rows.length) {
+    carrySavings = before.savings_cf  ?? before.savings_bf  ?? 0;
+    carryLoan    = before.loan_ledger_bal ?? before.loan_bal_bf ?? 0;
+    carryInt     = before.loan_int_cf ?? before.loan_int_bf ?? 0;
+    carryComm    = before.comm_bal_cf ?? before.comm_bal_bf ?? 0;
   }
 
   // 3. Walk forward from fromMonth, computing B/F and C/F
   const updates = []; // [memberId, column_key, amount, month, year]
 
   for (const p of periods) {
-    // Skip the previous-month entry (we only needed it for carry values)
-    if (p.year === prevYear && p.month === prevMonth) continue;
-
     const g = (k) => p.data[k] || 0;
 
     const savings_bf         = carrySavings;

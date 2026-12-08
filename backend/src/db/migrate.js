@@ -152,8 +152,26 @@ async function migrate() {
         year INTEGER NOT NULL,
         description TEXT,
         created_at TIMESTAMPTZ DEFAULT NOW(),
-        UNIQUE(member_id, month, year)
+        is_bank BOOLEAN DEFAULT FALSE,
+        UNIQUE(member_id, month, year, is_bank)
       );
+    `);
+
+    // Bring older databases in line: salary and bank savings are separate rows,
+    // so the unique key must include is_bank. Without this, every upload that
+    // upserts savings fails on the conflict target.
+    await client.query(`ALTER TABLE savings ADD COLUMN IF NOT EXISTS is_bank BOOLEAN DEFAULT FALSE`);
+    await client.query(`
+      DO $$
+      BEGIN
+        IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'savings_member_id_month_year_key') THEN
+          ALTER TABLE savings DROP CONSTRAINT savings_member_id_month_year_key;
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'savings_member_id_month_year_is_bank_key') THEN
+          ALTER TABLE savings ADD CONSTRAINT savings_member_id_month_year_is_bank_key
+            UNIQUE (member_id, month, year, is_bank);
+        END IF;
+      END $$;
     `);
 
     // Savings indexes

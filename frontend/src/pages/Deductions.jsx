@@ -308,6 +308,7 @@ export default function Deductions() {
   const [uploading,  setUploading]  = useState(false);
   const [uploadingReconciliation, setUploadingReconciliation] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [loanNotices, setLoanNotices] = useState(null);
   const [page,       setPage]       = useState(1);
   const [reconciliationData, setReconciliationData] = useState(null); // payroll deduction amounts
   const [showOnlyDiscrepancies, setShowOnlyDiscrepancies] = useState(false);
@@ -374,6 +375,9 @@ export default function Deductions() {
     try {
       const r = await api.post('/deductions/generate-next-month', { fromMonth: fromM, fromYear: fromY });
       toast(r.data.message);
+      setLoanNotices(r.data.loanNotices
+        ? { ...r.data.loanNotices, month: r.data.month, year: r.data.year }
+        : null);
       // Navigate to the generated month
       setMonth(r.data.month);
       setYear(r.data.year);
@@ -572,6 +576,73 @@ export default function Deductions() {
           )}
         </div>
       </div>
+
+      {loanNotices && loanNotices.month === month && loanNotices.year === year &&
+        (loanNotices.lastRepayment.length > 0 || loanNotices.alreadyCleared.length > 0) && (
+        <div className="card" style={{ padding: '16px 18px', marginBottom: 16 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+            <div>
+              <div style={{ fontWeight: 600 }}>Loan check for {MONTHS[month - 1]} {year}</div>
+              <div style={{ color: 'var(--muted)', fontSize: 12, marginTop: 3 }}>
+                Loan deductions are capped at what is still owed. Savings and every other line carry forward unchanged.
+                {' '}{loanNotices.lastRepayment.length} loan{loanNotices.lastRepayment.length === 1 ? '' : 's'} finishing this month,
+                {' '}{loanNotices.alreadyCleared.length} already cleared.
+              </div>
+            </div>
+            <button className="btn btn-secondary" onClick={() => setLoanNotices(null)}>Dismiss</button>
+          </div>
+
+          {loanNotices.lastRepayment.length > 0 && (
+            <div style={{ marginTop: 16 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: 0.6, color: 'var(--muted)' }}>
+                Last repayment this month
+              </div>
+              <div style={{ marginTop: 6, borderTop: '1px solid var(--border)' }}>
+                {loanNotices.lastRepayment.map((m) => (
+                  <div key={'lr-' + m.member_id} style={{
+                    display: 'flex', justifyContent: 'space-between', gap: 12,
+                    padding: '7px 0', borderBottom: '1px solid var(--border)',
+                    fontSize: 13, flexWrap: 'wrap',
+                  }}>
+                    <span><strong>{m.ledger_no}</strong> {m.full_name}</span>
+                    <span style={{ color: 'var(--muted)' }}>
+                      principal {fmtNGN(m.principal_deducted)} of {fmtNGN(m.principal_owed)}
+                      {' · '}interest {fmtNGN(m.interest_deducted)} of {fmtNGN(m.interest_owed)}
+                      {(m.principal_trimmed + m.interest_trimmed) > 0.005 && (
+                        <span style={{ marginLeft: 8, fontWeight: 600, color: 'var(--warning, #b45309)' }}>
+                          trimmed {fmtNGN(m.principal_trimmed + m.interest_trimmed)}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {loanNotices.alreadyCleared.length > 0 && (
+            <div style={{ marginTop: 16 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: 0.6, color: 'var(--muted)' }}>
+                Already cleared, loan deduction stopped
+              </div>
+              <div style={{ marginTop: 6, borderTop: '1px solid var(--border)' }}>
+                {loanNotices.alreadyCleared.map((m) => (
+                  <div key={'ac-' + m.member_id} style={{
+                    display: 'flex', justifyContent: 'space-between', gap: 12,
+                    padding: '7px 0', borderBottom: '1px solid var(--border)',
+                    fontSize: 13, flexWrap: 'wrap',
+                  }}>
+                    <span><strong>{m.ledger_no}</strong> {m.full_name}</span>
+                    <span style={{ color: 'var(--muted)' }}>
+                      would have deducted {fmtNGN(m.stopped_principal + m.stopped_interest)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {isPayroll && !loading && (
         <div style={{

@@ -1,6 +1,9 @@
 const db = require('../db');
 const { parse } = require('csv-parse/sync');
 const { propagateMemberBalances } = require('../utils/propagateBalances');
+const { rebuildMemberLoans } = require('../utils/loanAllocation');
+const { capLoanDeduction } = require('../utils/loanDeduction');
+const { rebuildLoansBulk } = require('../utils/loanAllocationBulk');
 
 // Headers that identify the member — not stored as financial data
 const IDENTITY_HEADERS = new Set([
@@ -217,51 +220,7 @@ async function updateTransColumn(req, res) {
   }
 }
 
-// Sync repayments from monthly deductions to loan tracking
-async function syncLoanRepayment(client, memberId, month, year, principalPaid, interestPaid, description) {
-  // If no payment made, skip
-  if (principalPaid <= 0 && interestPaid <= 0) {
-    return;
-  }
-  
-  // Get active or partially cleared loans
-  const loanRes = await client.query(
-    `SELECT id, remaining_balance, total_interest, interest_paid AS int_paid, months_paid, months_remaining, status
-     FROM loans
-     WHERE member_id=$1
-       AND (status='active' OR (status='cleared' AND interest_paid < total_interest))
-     ORDER BY created_at ASC
-     LIMIT 1`,
-    [memberId]
-  );
-  if (!loanRes.rows.length) return;
-  
-  const loan = loanRes.rows[0];
-  const remainingBalance = parseFloat(loan.remaining_balance) || 0;
-  const totalInterest = parseFloat(loan.total_interest) || 0;
-  const interestPaidSoFar = parseFloat(loan.int_paid) || 0;
-  
-  // Apply payment (trust the data, no MIN() caps)
-  const principalApplied = loan.status === 'cleared' ? 0 : Math.max(0, principalPaid || 0);
-  const interestApplied = Math.max(0, interestPaid || 0);
-  const hasPayment = principalApplied > 0 || interestApplied > 0;
-  
-  if (!hasPayment) return;
-
-  const newBalance = Math.max(0, remainingBalance - principalApplied);
-  const newMonthsRemaining = Math.max(0, parseInt(loan.months_remaining || 0) - 1);
-  const newStatus = newBalance <= 0 ? 'cleared' : 'active';
-  
-  await client.query(
-    'UPDATE loans SET remaining_balance=$1, interest_paid=$2, months_paid=months_paid+1, months_remaining=$3, status=$4, updated_at=NOW() WHERE id=$5',
-    [newBalance, Math.min(totalInterest, interestPaidSoFar + interestApplied), newMonthsRemaining, newStatus, loan.id]
-  );
-
-  await client.query(
-    'INSERT INTO loan_repayments (loan_id, member_id, principal_paid, interest_paid, month, year, description) VALUES ($1,$2,$3,$4,$5,$6,$7)',
-    [loan.id, memberId, principalApplied, interestApplied, month, year, description || 'Synced from monthly deductions']
-  );
-}
+// syncLoanRepayment lives in ../utils/loanSync and is shared by every import path.
 
 const CANONICAL_LABELS = {
   savings_bf:           { label: 'Savings B/F',                              sort: 1  },
@@ -663,13 +622,16 @@ async function uploadTransCSV(req, res) {
         matched++;
       }
 
+      // Declared outside the insert block: the propagation step below needs the
+      // list of affected members, and block-scoping it here used to throw
+      // "dMemberIds is not defined" and roll back an otherwise good upload.
+      const dMemberIds = [], dColKeys = [], dAmounts = [], dMonths = [], dYears = [];
       if (tMemberIds.length > 0) {
         const dedupMap = new Map();
         for (let i = 0; i < tMemberIds.length; ++i) {
           const key = `${tMemberIds[i]}|${tColKeys[i]}|${tMonths[i]}|${tYears[i]}`;
           dedupMap.set(key, tAmounts[i]);
         }
-        const dMemberIds = [], dColKeys = [], dAmounts = [], dMonths = [], dYears = [];
         for (const k of dedupMap.keys()) {
           const [member_id, colKey, month, year] = k.split('|');
           dMemberIds.push(parseInt(member_id));
@@ -712,17 +674,24 @@ async function uploadTransCSV(req, res) {
         const savYears       = savingsRecords.map(r => r[3]);
         const savDescriptions = savingsRecords.map(r => r[4]);
         
+        // The savings unique key is (member_id, month, year, is_bank). Salary
+        // savings land on is_bank = FALSE; leaving is_bank out of the conflict
+        // target makes Postgres reject the statement with "no unique or
+        // exclusion constraint matching the ON CONFLICT specification", which
+        // rolls back the entire upload.
         await client.query(
-          `INSERT INTO savings (member_id, amount, month, year, description)
-           SELECT * FROM UNNEST($1::int[], $2::numeric[], $3::int[], $4::int[], $5::text[])
-           ON CONFLICT (member_id, month, year) 
+          `INSERT INTO savings (member_id, amount, month, year, description, is_bank)
+           SELECT u.member_id, u.amount, u.month, u.year, u.description, FALSE
+           FROM UNNEST($1::int[], $2::numeric[], $3::int[], $4::int[], $5::text[])
+                AS u(member_id, amount, month, year, description)
+           ON CONFLICT (member_id, month, year, is_bank)
            DO UPDATE SET amount = EXCLUDED.amount, description = EXCLUDED.description`,
           [savMemberIds, savAmounts, savMonths, savYears, savDescriptions]
         );
       }
 
-      for (const [memberId, { principal_paid, interest_paid }] of loanSyncMap) {
-        await syncLoanRepayment(client, memberId, m, y, principal_paid, interest_paid, null);
+      for (const [memberId] of loanSyncMap) {
+        await rebuildMemberLoans(client, memberId);
       }
 
       for (const [memberId, monthsLeft] of durationOverrides) {
@@ -1051,6 +1020,33 @@ async function generateNextMonth(req, res) {
     }
 
     const g = (obj, k) => obj[k] || 0;
+
+    // A generated month repeats last month's standing deductions. The loan line
+    // must stop once nothing is owed, otherwise a cleared loan keeps being
+    // deducted month after month and the excess is clamped away by the balance.
+    const remainingRes = await db.query(`
+      SELECT l.member_id,
+             m.ledger_no, m.full_name,
+             COALESCE(SUM(l.remaining_balance), 0) AS principal_left,
+             COALESCE(SUM(GREATEST(0, l.total_interest - l.interest_paid)), 0) AS interest_left
+      FROM loans l
+      JOIN members m ON m.id = l.member_id
+      GROUP BY l.member_id, m.ledger_no, m.full_name
+    `);
+    const remainingOwed = {};
+    for (const r of remainingRes.rows) {
+      remainingOwed[r.member_id] = {
+        principal: parseFloat(r.principal_left) || 0,
+        interest: parseFloat(r.interest_left) || 0,
+        ledger_no: r.ledger_no,
+        full_name: r.full_name,
+      };
+    }
+
+    const identRes = await db.query('SELECT id, ledger_no, full_name FROM members');
+    const identity = {};
+    for (const r of identRes.rows) identity[r.id] = r;
+
     const client = await db.getClient();
     let generated = 0;
 
@@ -1063,6 +1059,8 @@ async function generateNextMonth(req, res) {
 
       const loanSyncs = [];
       const bulkRows = [];
+      const lastRepayment = [];
+      const alreadyCleared = [];
       
       for (const [memberId, prev] of Object.entries(memberData)) {
         const savings_bf           = g(prev, 'savings_cf') || g(prev, 'savings_bf');
@@ -1073,13 +1071,14 @@ async function generateNextMonth(req, res) {
 
         const loan_bal_bf          = g(prev, 'loan_ledger_bal') || g(prev, 'loan_bal_bf');
         const loan_granted         = 0;
-        const loan_repayment       = g(prev, 'loan_repayment');
+        const owed = remainingOwed[memberId] || { principal: 0, interest: 0 };
+        const loan_repayment       = capLoanDeduction(g(prev, 'loan_repayment'), owed.principal);
         const loan_repayment_bank  = 0;
         const loan_ledger_bal      = Math.max(0, loan_bal_bf + loan_granted - loan_repayment - loan_repayment_bank);
 
         const loan_int_bf          = g(prev, 'loan_int_cf') || g(prev, 'loan_int_bf');
         const loan_int_charged     = loan_granted > 0 ? Math.round(loan_granted * interestRate * 100) / 100 : 0;
-        const loan_int_paid        = g(prev, 'loan_int_paid');
+        const loan_int_paid        = capLoanDeduction(g(prev, 'loan_int_paid'), owed.interest);
         const loan_int_paid_bank   = 0;
         const loan_int_cf          = Math.max(0, loan_int_bf + loan_int_charged - loan_int_paid - loan_int_paid_bank);
 
@@ -1094,6 +1093,34 @@ async function generateNextMonth(req, res) {
         const total_deduction      = savings_add + savings_add_bank + loan_repayment + loan_repayment_bank 
                                    + loan_int_paid + loan_int_paid_bank + comm_repayment + comm_repayment_bank 
                                    + form + other_charges;
+
+        // Admin notices: whose loan finishes with this deduction, and whose loan
+        // was already cleared so the standing line has been stopped.
+        const copiedP = g(prev, 'loan_repayment');
+        const copiedI = g(prev, 'loan_int_paid');
+        const who = identity[memberId] || {};
+        const base = { member_id: parseInt(memberId), ledger_no: who.ledger_no || null, full_name: who.full_name || null };
+        const r2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+
+        if (owed.principal <= 0.005 && owed.interest <= 0.005) {
+          if (copiedP > 0.005 || copiedI > 0.005) {
+            alreadyCleared.push({
+              ...base,
+              stopped_principal: r2(copiedP),
+              stopped_interest: r2(copiedI),
+            });
+          }
+        } else if (owed.principal - loan_repayment <= 0.005 && owed.interest - loan_int_paid <= 0.005) {
+          lastRepayment.push({
+            ...base,
+            principal_deducted: r2(loan_repayment),
+            interest_deducted: r2(loan_int_paid),
+            principal_owed: r2(owed.principal),
+            interest_owed: r2(owed.interest),
+            principal_trimmed: r2(Math.max(0, copiedP - loan_repayment)),
+            interest_trimmed: r2(Math.max(0, copiedI - loan_int_paid)),
+          });
+        }
 
         const newData = {
           savings_bf, savings_add, savings_add_bank, savings_withdrawal, savings_cf,
@@ -1128,8 +1155,8 @@ async function generateNextMonth(req, res) {
         `, flatValues);
       }
 
-      for (const { memberId, principal_paid, interest_paid } of loanSyncs) {
-        await syncLoanRepayment(client, memberId, tgtMonth, tgtYear, principal_paid, interest_paid, 'Auto-generated');
+      if (loanSyncs.length > 0) {
+        await rebuildLoansBulk(client, loanSyncs.map((s) => s.memberId));
       }
 
       await client.query('COMMIT');
@@ -1137,6 +1164,10 @@ async function generateNextMonth(req, res) {
         message: `Generated ${generated} record${generated !== 1 ? 's' : ''} for ${MONTH_NAMES[tgtMonth - 1]} ${tgtYear} in Nigerian Naira (₦)`,
         month: tgtMonth, year: tgtYear, generated,
         sourceMonth: srcMonth, sourceYear: srcYear,
+        loanNotices: {
+          lastRepayment: lastRepayment.sort((a, b) => (a.ledger_no || '').localeCompare(b.ledger_no || '')),
+          alreadyCleared: alreadyCleared.sort((a, b) => (a.ledger_no || '').localeCompare(b.ledger_no || '')),
+        },
       });
     } catch (err) {
       await client.query('ROLLBACK');
@@ -1222,63 +1253,14 @@ async function patchMonthEntry(req, res) {
       `, [member_id, key, amount, m, y]);
     }
 
-    // Propagate changes to subsequent months
-    let currM = m;
-    let currY = y;
-    let currData = finalData;
+    // Editing a month must move the loan record with it. Rebuilding from the
+    // whole ledger keeps backdated edits from being lumped onto one loan.
+    await rebuildMemberLoans(client, member_id);
 
-    while (true) {
-      let nextM = currM + 1;
-      let nextY = currY;
-      if (nextM > 12) {
-        nextM = 1;
-        nextY++;
-      }
-
-      // Check if next month exists
-      const nextExisting = await client.query(
-        'SELECT column_key, amount FROM monthly_trans WHERE member_id=$1 AND month=$2 AND year=$3',
-        [member_id, nextM, nextY]
-      );
-
-      if (nextExisting.rows.length === 0) {
-        break; // No more months to propagate to
-      }
-
-      const nextData = {};
-      for (const r of nextExisting.rows) nextData[r.column_key] = parseFloat(r.amount) || 0;
-
-      // Update B/F values from current month's C/F values
-      nextData['savings_bf'] = currData.savings_cf;
-      nextData['loan_bal_bf'] = currData.loan_ledger_bal;
-      nextData['loan_int_bf'] = currData.loan_int_cf;
-      nextData['comm_bal_bf'] = currData.comm_bal_cf;
-
-      // Recalculate C/F values for the next month
-      const gNext = (k) => nextData[k] || 0;
-      
-      const savings_cf_next = Math.max(0, gNext('savings_bf') + gNext('savings_add') + gNext('savings_add_bank') - gNext('savings_withdrawal'));
-      const loan_ledger_bal_next = Math.max(0, gNext('loan_bal_bf') + gNext('loan_granted') - gNext('loan_repayment') - gNext('loan_repayment_bank'));
-      const loan_int_cf_next = Math.max(0, gNext('loan_int_bf') + gNext('loan_int_charged') - gNext('loan_int_paid') - gNext('loan_int_paid_bank'));
-      const comm_bal_cf_next = Math.max(0, gNext('comm_bal_bf') + gNext('comm_add') - gNext('comm_repayment') - gNext('comm_repayment_bank'));
-
-      nextData['savings_cf'] = savings_cf_next;
-      nextData['loan_ledger_bal'] = loan_ledger_bal_next;
-      nextData['loan_int_cf'] = loan_int_cf_next;
-      nextData['comm_bal_cf'] = comm_bal_cf_next;
-
-      // Save updated next month
-      for (const key of ['savings_bf', 'loan_bal_bf', 'loan_int_bf', 'comm_bal_bf', 'savings_cf', 'loan_ledger_bal', 'loan_int_cf', 'comm_bal_cf']) {
-        await client.query(`
-          UPDATE monthly_trans SET amount = $1, updated_at = NOW()
-          WHERE member_id = $2 AND column_key = $3 AND month = $4 AND year = $5
-        `, [nextData[key], member_id, key, nextM, nextY]);
-      }
-
-      currM = nextM;
-      currY = nextY;
-      currData = nextData;
-    }
+    // Propagate changes forward through every later month that has data,
+    // including across missing months, so a backdated entry never leaves a
+    // stale opening balance behind.
+    await propagateMemberBalances(client, member_id, m, y);
 
     await client.query('COMMIT');
     const newKeyMap = {

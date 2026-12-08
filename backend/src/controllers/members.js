@@ -9,6 +9,7 @@ const XLSX = require('xlsx');           // npm install xlsx  (already in most No
 const { parse } = require('csv-parse/sync');
 const { ensureMemberAccount } = require('../utils/memberAccounts');
 const { getMailer } = require('../utils/mailer');
+const { syncLoanRepayment } = require('../utils/loanSync');
 
 
 const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -601,7 +602,12 @@ async function getMembers(req, res) {
         SELECT m.*,
           COALESCE(s.total_savings, 0) AS total_savings,
           COALESCE(l.loan_balance, 0) AS loan_balance,
-          COALESCE(l.interest_due, 0) AS interest_due,
+          COALESCE(
+            (SELECT mt.amount FROM monthly_trans mt
+             WHERE mt.member_id = m.id AND mt.column_key = 'loan_int_cf'
+             ORDER BY mt.year DESC, mt.month DESC LIMIT 1),
+            COALESCE(l.interest_due, 0)
+          ) AS interest_due,
           l.active_loans
         FROM members m
         LEFT JOIN (
@@ -635,7 +641,12 @@ async function getMembers(req, res) {
         SELECT m.*,
           COALESCE(s.total_savings, 0) AS total_savings,
           COALESCE(l.loan_balance, 0) AS loan_balance,
-          COALESCE(l.interest_due, 0) AS interest_due,
+          COALESCE(
+            (SELECT mt.amount FROM monthly_trans mt
+             WHERE mt.member_id = m.id AND mt.column_key = 'loan_int_cf'
+             ORDER BY mt.year DESC, mt.month DESC LIMIT 1),
+            COALESCE(l.interest_due, 0)
+          ) AS interest_due,
           l.active_loans
         FROM members m
         LEFT JOIN (
@@ -710,7 +721,13 @@ async function getMember(req, res) {
            FROM loans l WHERE l.member_id = m.id AND l.status = 'active'),
           0
         ) AS loan_balance,
-        COALESCE((SELECT SUM(l.total_interest - l.interest_paid) FROM loans l WHERE l.member_id = m.id AND l.status = 'active'), 0) AS interest_due,
+        COALESCE(
+          (SELECT mt.amount FROM monthly_trans mt
+           WHERE mt.member_id = m.id AND mt.column_key = 'loan_int_cf'
+           ORDER BY mt.year DESC, mt.month DESC LIMIT 1),
+          (SELECT SUM(l.total_interest - l.interest_paid) FROM loans l WHERE l.member_id = m.id AND l.status = 'active'),
+          0
+        ) AS interest_due,
         (SELECT COUNT(*) FROM loans l WHERE l.member_id = m.id AND l.status = 'active') AS active_loans
       FROM members m
       WHERE m.id = $1
@@ -1239,17 +1256,17 @@ async function importBalances(req, res) {
 
         if (savingsBF > 0) {
           await client.query(`
-            INSERT INTO savings (member_id, amount, month, year, description)
-            VALUES ($1,$2,$3,$4,'Balance B/F')
-            ON CONFLICT (member_id, month, year) DO UPDATE SET amount=EXCLUDED.amount
+            INSERT INTO savings (member_id, amount, month, year, description, is_bank)
+            VALUES ($1,$2,$3,$4,'Balance B/F', FALSE)
+            ON CONFLICT (member_id, month, year, is_bank) DO UPDATE SET amount=EXCLUDED.amount
           `, [memberId, savingsBF, bfMonth, bfYear]);
         }
         if (monthlySavings > 0 || savingsBank > 0) {
           const savTotal = monthlySavings + savingsBank;
           await client.query(`
-            INSERT INTO savings (member_id, amount, month, year, description)
-            VALUES ($1,$2,$3,$4,'Monthly Savings')
-            ON CONFLICT (member_id, month, year) DO UPDATE SET amount=EXCLUDED.amount
+            INSERT INTO savings (member_id, amount, month, year, description, is_bank)
+            VALUES ($1,$2,$3,$4,'Monthly Savings', FALSE)
+            ON CONFLICT (member_id, month, year, is_bank) DO UPDATE SET amount=EXCLUDED.amount
           `, [memberId, savTotal, dataMonth, dataYear]);
         }
 
@@ -1346,6 +1363,17 @@ async function importBalances(req, res) {
             DO UPDATE SET amount=EXCLUDED.amount, updated_at=NOW()
           `, [memberId, column_key, amount, dataMonth, dataYear]);
         }
+
+        // Keep the loan record in step with imported monthly deductions.
+        await syncLoanRepayment(
+          client,
+          memberId,
+          dataMonth,
+          dataYear,
+          monthlyPrincipal + loanPrinBank,
+          monthlyInterest + loanIntBank,
+          'Synced from monthly deductions'
+        );
 
         await client.query('COMMIT');
         imported++;
