@@ -12,6 +12,18 @@ const IDENTITY_HEADERS = new Set([
   'email', 'e-mail', 'bank', 'account', 'account number', 'acct',
   'department', 'next of kin', 'kin', 'relation', 'date of admission'
 ]);
+
+// Activity columns that may hold a manual entry for the target month. When a
+// month is regenerated these are preserved if non-zero and different from the
+// carried-forward figure, while derived balances are always recomputed.
+const MERGE_PRESERVE_KEYS = [
+  'savings_add', 'savings_add_bank', 'savings_withdrawal',
+  'loan_granted', 'loan_int_charged', 'loan_repayment', 'loan_repayment_bank',
+  'loan_int_paid', 'loan_int_paid_bank',
+  'comm_add', 'comm_repayment', 'comm_repayment_bank',
+  'form', 'other_charges',
+];
+
 const toDateOrNull = (v) => {
   if (!v || typeof v !== 'string') return null;
   const s = v.trim();
@@ -971,18 +983,15 @@ async function generateNextMonth(req, res) {
     let tgtYear  = srcYear;
     if (tgtMonth > 12) { tgtMonth = 1; tgtYear++; }
 
-    if (!force) {
-      const existCheck = await db.query(
-        'SELECT COUNT(*) AS cnt FROM monthly_trans WHERE month=$1 AND year=$2',
-        [tgtMonth, tgtYear]
-      );
-      if (parseInt(existCheck.rows[0].cnt) > 0) {
-        return res.status(409).json({
-          error: `Data for ${MONTH_NAMES[tgtMonth - 1]} ${tgtYear} already exists.`,
-          month: tgtMonth, year: tgtYear, exists: true,
-        });
-      }
-    }
+    const existCheck = await db.query(
+      'SELECT COUNT(*) AS cnt FROM monthly_trans WHERE month=$1 AND year=$2',
+      [tgtMonth, tgtYear]
+    );
+    const targetExists = parseInt(existCheck.rows[0].cnt) > 0;
+    // When the target already has data, regenerate it from the source month and
+    // keep any manual activity already recorded there (loans granted, commodity
+    // purchases, repayments, edited savings) instead of refusing to run.
+    const merging = !force && targetExists;
 
     const srcCheck = await db.query(
       'SELECT COUNT(*) AS cnt FROM monthly_trans WHERE month=$1 AND year=$2',
@@ -1057,88 +1066,135 @@ async function generateNextMonth(req, res) {
         await client.query('DELETE FROM monthly_trans WHERE month=$1 AND year=$2', [tgtMonth, tgtYear]);
       }
 
+      let manualEntriesPreserved = 0;
+      const existingTarget = {};
+      if (merging) {
+        const exRes = await client.query(
+          'SELECT member_id, column_key, amount FROM monthly_trans WHERE month=$1 AND year=$2',
+          [tgtMonth, tgtYear]
+        );
+        for (const row of exRes.rows) {
+          const mid = String(row.member_id);
+          if (!existingTarget[mid]) existingTarget[mid] = {};
+          existingTarget[mid][row.column_key] = parseFloat(row.amount) || 0;
+        }
+      }
+
       const loanSyncs = [];
       const bulkRows = [];
       const lastRepayment = [];
       const alreadyCleared = [];
       
       for (const [memberId, prev] of Object.entries(memberData)) {
-        const savings_bf           = g(prev, 'savings_cf') || g(prev, 'savings_bf');
-        const savings_add          = g(prev, 'savings_add');
-        const savings_add_bank     = 0;
-        const savings_withdrawal   = g(prev, 'savings_withdrawal');
-        const savings_cf           = savings_bf + savings_add + savings_add_bank - savings_withdrawal;
-
-        const loan_bal_bf          = g(prev, 'loan_ledger_bal') || g(prev, 'loan_bal_bf');
-        const loan_granted         = 0;
         const owed = remainingOwed[memberId] || { principal: 0, interest: 0 };
-        const loan_repayment       = capLoanDeduction(g(prev, 'loan_repayment'), owed.principal);
-        const loan_repayment_bank  = 0;
-        const loan_ledger_bal      = Math.max(0, loan_bal_bf + loan_granted - loan_repayment - loan_repayment_bank);
 
-        const loan_int_bf          = g(prev, 'loan_int_cf') || g(prev, 'loan_int_bf');
-        const loan_int_charged     = loan_granted > 0 ? Math.round(loan_granted * interestRate * 100) / 100 : 0;
-        const loan_int_paid        = capLoanDeduction(g(prev, 'loan_int_paid'), owed.interest);
-        const loan_int_paid_bank   = 0;
-        const loan_int_cf          = Math.max(0, loan_int_bf + loan_int_charged - loan_int_paid - loan_int_paid_bank);
+        // Distinguish "closing balance is genuinely 0" from "column absent".
+        // A truthiness fallback would reopen a balance that was cleared last
+        // month (0 || old_bf), creating phantom deductions.
+        const hasCol = (k) => Object.prototype.hasOwnProperty.call(prev, k);
+        const carryBal = (cfKey, bfKey) => hasCol(cfKey) ? (g(prev, cfKey)) : (g(prev, bfKey));
 
-        const comm_bal_bf          = g(prev, 'comm_bal_cf') || g(prev, 'comm_bal_bf');
-        const comm_add             = 0;
-        const comm_repayment       = g(prev, 'comm_repayment');
-        const comm_repayment_bank  = 0;
-        const comm_bal_cf          = Math.max(0, comm_bal_bf + comm_add - comm_repayment - comm_repayment_bank);
+        // Carry the standing figures forward from the source month.
+        const v = {
+          savings_bf:           carryBal('savings_cf', 'savings_bf'),
+          savings_add:          g(prev, 'savings_add'),
+          savings_add_bank:     0,
+          // A withdrawal is a one-off event, not a standing monthly deduction.
+          savings_withdrawal:   0,
+          loan_bal_bf:          carryBal('loan_ledger_bal', 'loan_bal_bf'),
+          loan_granted:         0,
+          loan_repayment:       capLoanDeduction(g(prev, 'loan_repayment'), owed.principal),
+          loan_repayment_bank:  0,
+          loan_int_bf:          carryBal('loan_int_cf', 'loan_int_bf'),
+          loan_int_charged:     0,
+          loan_int_paid:        capLoanDeduction(g(prev, 'loan_int_paid'), owed.interest),
+          loan_int_paid_bank:   0,
+          comm_bal_bf:          carryBal('comm_bal_cf', 'comm_bal_bf'),
+          comm_add:             0,
+          comm_repayment:       g(prev, 'comm_repayment'),
+          comm_repayment_bank:  0,
+          form:                 0,
+          other_charges:        0,
+        };
 
-        const form                 = 0;
-        const other_charges        = 0;
-        const total_deduction      = savings_add + savings_add_bank + loan_repayment + loan_repayment_bank 
-                                   + loan_int_paid + loan_int_paid_bank + comm_repayment + comm_repayment_bank 
-                                   + form + other_charges;
+        // Keep manual activity already recorded in the target month. A value is
+        // kept only when it is non-zero and differs from the carried figure, so
+        // stale zeros left by an old edit cannot wipe a carried balance.
+        if (merging && existingTarget[memberId]) {
+          const ex = existingTarget[memberId];
+          for (const key of MERGE_PRESERVE_KEYS) {
+            if (ex[key] === undefined) continue;
+            if (Math.abs(ex[key]) > 0.005 && Math.abs(ex[key] - (v[key] || 0)) > 0.005) {
+              v[key] = ex[key];
+              manualEntriesPreserved++;
+            }
+          }
+        }
+
+        // Re-cap every carried repayment by what is actually available this
+        // month: the loan record, the ledger opening balance (plus any loan
+        // granted this month), and the commodity balance. This stops a cleared
+        // standing deduction from being collected again.
+        const principalAvail = Math.min(owed.principal, v.loan_bal_bf + v.loan_granted);
+        const interestAvail  = Math.min(owed.interest,  v.loan_int_bf + v.loan_int_charged);
+        const commAvail      = Math.max(0, v.comm_bal_bf + v.comm_add);
+
+        v.loan_repayment = capLoanDeduction(v.loan_repayment, principalAvail);
+        v.loan_repayment_bank = capLoanDeduction(v.loan_repayment_bank, Math.max(0, principalAvail - v.loan_repayment));
+        v.loan_int_paid = capLoanDeduction(v.loan_int_paid, interestAvail);
+        v.loan_int_paid_bank = capLoanDeduction(v.loan_int_paid_bank, Math.max(0, interestAvail - v.loan_int_paid));
+        v.comm_repayment = capLoanDeduction(v.comm_repayment, commAvail);
+        v.comm_repayment_bank = capLoanDeduction(v.comm_repayment_bank, Math.max(0, commAvail - v.comm_repayment));
+
+        const savings_cf      = Math.max(0, v.savings_bf + v.savings_add + v.savings_add_bank - v.savings_withdrawal);
+        const loan_ledger_bal = Math.max(0, v.loan_bal_bf + v.loan_granted - v.loan_repayment - v.loan_repayment_bank);
+        const loan_int_cf     = Math.max(0, v.loan_int_bf + v.loan_int_charged - v.loan_int_paid - v.loan_int_paid_bank);
+        const comm_bal_cf     = Math.max(0, v.comm_bal_bf + v.comm_add - v.comm_repayment - v.comm_repayment_bank);
+        const total_deduction = v.savings_add + v.savings_add_bank + v.loan_repayment + v.loan_repayment_bank
+                              + v.loan_int_paid + v.loan_int_paid_bank + v.comm_repayment + v.comm_repayment_bank
+                              + v.form + v.other_charges;
 
         // Admin notices: whose loan finishes with this deduction, and whose loan
         // was already cleared so the standing line has been stopped.
         const copiedP = g(prev, 'loan_repayment');
         const copiedI = g(prev, 'loan_int_paid');
         const who = identity[memberId] || {};
-        const base = { member_id: parseInt(memberId), ledger_no: who.ledger_no || null, full_name: who.full_name || null };
+        const notice = { member_id: parseInt(memberId), ledger_no: who.ledger_no || null, full_name: who.full_name || null };
         const r2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 
         if (owed.principal <= 0.005 && owed.interest <= 0.005) {
           if (copiedP > 0.005 || copiedI > 0.005) {
             alreadyCleared.push({
-              ...base,
+              ...notice,
               stopped_principal: r2(copiedP),
               stopped_interest: r2(copiedI),
             });
           }
-        } else if (owed.principal - loan_repayment <= 0.005 && owed.interest - loan_int_paid <= 0.005) {
+        } else if (owed.principal - v.loan_repayment <= 0.005 && owed.interest - v.loan_int_paid <= 0.005) {
           lastRepayment.push({
-            ...base,
-            principal_deducted: r2(loan_repayment),
-            interest_deducted: r2(loan_int_paid),
+            ...notice,
+            principal_deducted: r2(v.loan_repayment),
+            interest_deducted: r2(v.loan_int_paid),
             principal_owed: r2(owed.principal),
             interest_owed: r2(owed.interest),
-            principal_trimmed: r2(Math.max(0, copiedP - loan_repayment)),
-            interest_trimmed: r2(Math.max(0, copiedI - loan_int_paid)),
+            principal_trimmed: r2(Math.max(0, copiedP - v.loan_repayment)),
+            interest_trimmed: r2(Math.max(0, copiedI - v.loan_int_paid)),
           });
         }
 
         const newData = {
-          savings_bf, savings_add, savings_add_bank, savings_withdrawal, savings_cf,
-          loan_bal_bf, loan_granted, loan_repayment, loan_repayment_bank, loan_ledger_bal,
-          loan_int_bf, loan_int_charged, loan_int_paid, loan_int_paid_bank, loan_int_cf,
-          comm_bal_bf, comm_add, comm_repayment, comm_repayment_bank, comm_bal_cf,
-          form, other_charges, total_deduction,
+          ...v, savings_cf, loan_ledger_bal, loan_int_cf, comm_bal_cf, total_deduction,
         };
         
         for (const [key, amount] of Object.entries(newData)) {
           bulkRows.push([memberId, key, amount, tgtMonth, tgtYear]);
         }
         
-        if (loan_repayment + loan_repayment_bank > 0 || loan_int_paid + loan_int_paid_bank > 0) {
+        if (v.loan_repayment + v.loan_repayment_bank > 0 || v.loan_int_paid + v.loan_int_paid_bank > 0) {
           loanSyncs.push({
             memberId: parseInt(memberId),
-            principal_paid: loan_repayment + loan_repayment_bank,
-            interest_paid: loan_int_paid + loan_int_paid_bank,
+            principal_paid: v.loan_repayment + v.loan_repayment_bank,
+            interest_paid: v.loan_int_paid + v.loan_int_paid_bank,
           });
         }
         generated++;
@@ -1160,9 +1216,15 @@ async function generateNextMonth(req, res) {
       }
 
       await client.query('COMMIT');
+      const monthName = `${MONTH_NAMES[tgtMonth - 1]} ${tgtYear}`;
+      const message = merging
+        ? `Regenerated ${monthName} from ${MONTH_NAMES[srcMonth - 1]} ${srcYear} for ${generated} member${generated !== 1 ? 's' : ''}, preserving ${manualEntriesPreserved} manual entr${manualEntriesPreserved === 1 ? 'y' : 'ies'}.`
+        : `Generated ${generated} record${generated !== 1 ? 's' : ''} for ${monthName} in Nigerian Naira (₦)`;
       res.json({
-        message: `Generated ${generated} record${generated !== 1 ? 's' : ''} for ${MONTH_NAMES[tgtMonth - 1]} ${tgtYear} in Nigerian Naira (₦)`,
+        message,
         month: tgtMonth, year: tgtYear, generated,
+        merged: merging,
+        manualEntriesPreserved,
         sourceMonth: srcMonth, sourceYear: srcYear,
         loanNotices: {
           lastRepayment: lastRepayment.sort((a, b) => (a.ledger_no || '').localeCompare(b.ledger_no || '')),

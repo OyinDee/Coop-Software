@@ -27,6 +27,14 @@ const DEDUCTION_KEYS = new Set([
   'other_charges',
 ]);
 
+// Lines paid directly to the bank, outside payroll. They are real deductions
+// from the loan/savings balance, but payroll never collects them, so they must
+// not count against the payroll reconciliation as outstanding.
+const BANK_PAID_KEYS = new Set(['savings_bank', 'loan_repayment_bank']);
+const PAYROLL_DEDUCTION_KEYS = new Set(
+  Array.from(DEDUCTION_KEYS).filter((k) => !BANK_PAID_KEYS.has(k))
+);
+
 const NON_CURRENCY_KEYS = new Set([
   'ln_duration_left',
   'com_gad_duration_left',
@@ -406,6 +414,14 @@ export default function Deductions() {
     }, 0);
   }
 
+  // Payroll-collectable part of the deduction: everything except bank-paid lines.
+  function rowPayrollTotal(m) {
+    return displayColumns.reduce((s, c) => {
+      if (!PAYROLL_DEDUCTION_KEYS.has(c.key)) return s;
+      return s + (parseFloat(m[c.key]) || 0);
+    }, 0);
+  }
+
   // ── Filter ────────────────────────────────────────────────────────────────
   const filtered = members.filter((m) => {
     if (!search && !showOnlyDiscrepancies) return true;
@@ -424,7 +440,7 @@ export default function Deductions() {
     // Discrepancy filter
     let hasDiscrepancy = true;
     if (showOnlyDiscrepancies && reconciliationData) {
-      const expectedTotal = rowTotal(m);
+      const expectedTotal = rowPayrollTotal(m);
       const staffKey = normalizeReconKey(m.staff_no);
       const actualDeducted = (staffKey && reconciliationData[staffKey] !== undefined)
         ? reconciliationData[staffKey]
@@ -457,7 +473,9 @@ export default function Deductions() {
   const getDiscrepancy = (member) => {
     const actualDeducted = getActualDeducted(member);
     if (actualDeducted === null) return null;
-    return rowTotal(member) - actualDeducted;
+    // Bank-paid lines never go through payroll, so only payroll deductions
+    // are reconciled against the payroll file.
+    return rowPayrollTotal(member) - actualDeducted;
   };
 
   const hasDiscrepancy = (member) => {
@@ -514,7 +532,7 @@ export default function Deductions() {
     const body = members.map((m) => [
       m.staff_no || '',
       `"${m.full_name}"`,
-      rowTotal(m).toFixed(2),
+      rowPayrollTotal(m).toFixed(2),
     ]);
     
     const csv = [headers, ...body].map((r) => r.join(',')).join('\n');
@@ -828,7 +846,7 @@ export default function Deductions() {
                 {reconciliationData && (
                   <>
                     <th style={{ minWidth: 120, textAlign: 'right' }}>ACTUAL DEDUCTED</th>
-                    <th style={{ minWidth: 120, textAlign: 'right' }}>OUTSTANDING</th>
+                    <th style={{ minWidth: 120, textAlign: 'right' }} title="Payroll expected minus actual deducted. Bank-paid lines are excluded because they never go through payroll.">OUTSTANDING</th>
                   </>
                 )}
                 <th style={{ minWidth: 60 }}></th>
@@ -1012,4 +1030,3 @@ export default function Deductions() {
     </Layout>
   );
 }
-
