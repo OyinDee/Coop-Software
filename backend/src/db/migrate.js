@@ -78,6 +78,10 @@ async function migrate() {
     await client.query(`CREATE INDEX IF NOT EXISTS idx_members_ledger_no ON members(ledger_no)`);
     await client.query(`CREATE INDEX IF NOT EXISTS idx_members_staff_no ON members(staff_no)`);
 
+    // Auto-deactivation (when a loan's duration expires on upload) records why a
+    // member was deactivated, and the reactivation screen reads it back.
+    await client.query(`ALTER TABLE members ADD COLUMN IF NOT EXISTS deactivation_reason VARCHAR(50)`);
+
     // Member portal accounts (one per member, created automatically)
     await client.query(`
       CREATE TABLE IF NOT EXISTS member_accounts (
@@ -228,6 +232,11 @@ async function migrate() {
     // Add description to loan_repayments (for custom repayment narration)
     await client.query(`
       ALTER TABLE loan_repayments ADD COLUMN IF NOT EXISTS description TEXT;
+    `);
+
+    // Repayment channel: ledger deduction vs. bank payment.
+    await client.query(`
+      ALTER TABLE loan_repayments ADD COLUMN IF NOT EXISTS is_bank BOOLEAN DEFAULT FALSE;
     `);
 
     // Loan repayments indexes
@@ -396,6 +405,29 @@ async function migrate() {
     // Optional contact email for administrator accounts so they can self-serve
     // a password reset (member accounts already have members.email).
     await client.query(`ALTER TABLE admins ADD COLUMN IF NOT EXISTS email VARCHAR(200)`);
+
+    // Member loan applications. A member chooses an amount and a fixed
+    // repayment duration; an admin confirms the disbursement month and the
+    // application becomes a real loan in the loans table.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS loan_applications (
+        id SERIAL PRIMARY KEY,
+        member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        amount NUMERIC(15,2) NOT NULL,
+        duration_months INTEGER NOT NULL,
+        purpose TEXT,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+        disbursed_month INTEGER,
+        disbursed_year INTEGER,
+        loan_id INTEGER REFERENCES loans(id) ON DELETE SET NULL,
+        reviewed_by VARCHAR(100),
+        reviewed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+    `);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_loan_applications_member ON loan_applications(member_id, status)`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_loan_applications_status ON loan_applications(status, created_at)`);
 
     await client.query('COMMIT');
     console.log('Migration completed successfully');

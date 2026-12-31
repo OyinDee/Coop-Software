@@ -120,4 +120,105 @@ async function changeMyPassword(req, res) {
   }
 }
 
-module.exports = { getMyProfile, getMyMonthlyReport, downloadMyStatementPdf, changeMyPassword };
+// A member can correct their own bank details. The name they type must match
+// their registered name, so a form submission is also a confirmation of who
+// the account belongs to. Only bank and account_number are ever writable here.
+async function updateMyBankDetails(req, res) {
+  const { full_name, bank, account_number } = req.body || {};
+  const clean = (s) => String(s == null ? '' : s).trim().replace(/\s+/g, ' ');
+  const name = clean(full_name);
+  const bankName = clean(bank);
+  const account = String(account_number == null ? '' : account_number).replace(/[\s-]/g, '');
+
+  if (!name || !bankName || !account) {
+    return res.status(400).json({ error: 'Full name, bank and account number are required' });
+  }
+  if (!/^\d{10}$/.test(account)) {
+    return res.status(400).json({ error: 'Account number must be 10 digits' });
+  }
+  if (bankName.length > 100) {
+    return res.status(400).json({ error: 'Bank name is too long' });
+  }
+
+  try {
+    const result = await db.query(
+      `SELECT id, full_name FROM members WHERE id = $1 AND is_active = TRUE`,
+      [req.admin.memberId]
+    );
+    const member = result.rows[0];
+    if (!member) return res.status(404).json({ error: 'Member not found' });
+
+    const norm = (s) => clean(s).toLowerCase();
+    if (norm(member.full_name) !== norm(name)) {
+      return res.status(400).json({ error: 'The name you entered does not match your registered name' });
+    }
+
+    const updated = await db.query(
+      `UPDATE members SET bank = $1, account_number = $2, updated_at = NOW()
+       WHERE id = $3
+       RETURNING id, ledger_no, staff_no, full_name, email, phone, department, bank, account_number`,
+      [bankName, account, req.admin.memberId]
+    );
+    res.json({ member: updated.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+// Repayment durations a member may choose. Amount is free-form; the duration
+// is one of these fixed options.
+const LOAN_DURATIONS = [3, 6, 12, 18, 24];
+const MAX_LOAN_AMOUNT = 1000000000;
+
+async function createLoanApplication(req, res) {
+  const { amount, duration_months, purpose } = req.body || {};
+  const amountNumber = Number(amount);
+  const duration = Number(duration_months);
+
+  if (!Number.isFinite(amountNumber) || amountNumber <= 0) {
+    return res.status(400).json({ error: 'Enter a valid loan amount' });
+  }
+  const amountRounded = Math.round(amountNumber * 100) / 100;
+  if (amountRounded > MAX_LOAN_AMOUNT) {
+    return res.status(400).json({ error: 'Loan amount is too large' });
+  }
+  if (!LOAN_DURATIONS.includes(duration)) {
+    return res.status(400).json({ error: 'Duration must be 3, 6, 12, 18 or 24 months' });
+  }
+  const cleanPurpose = purpose == null ? null : String(purpose).trim().slice(0, 300) || null;
+
+  try {
+    const result = await db.query(
+      `INSERT INTO loan_applications (member_id, amount, duration_months, purpose)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, member_id, amount, duration_months, purpose, status, created_at`,
+      [req.admin.memberId, amountRounded, duration, cleanPurpose]
+    );
+    res.status(201).json({ application: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+async function getMyLoanApplications(req, res) {
+  try {
+    const result = await db.query(
+      `SELECT a.id, a.amount, a.duration_months, a.purpose, a.status,
+              a.disbursed_month, a.disbursed_year, a.loan_id, a.created_at, a.reviewed_at,
+              l.status AS loan_status, l.remaining_balance
+       FROM loan_applications a
+       LEFT JOIN loans l ON l.id = a.loan_id
+       WHERE a.member_id = $1
+       ORDER BY a.created_at DESC, a.id DESC`,
+      [req.admin.memberId]
+    );
+    res.json({ applications: result.rows, durations: LOAN_DURATIONS });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+module.exports = {
+  getMyProfile, getMyMonthlyReport, downloadMyStatementPdf, changeMyPassword,
+  updateMyBankDetails, createLoanApplication, getMyLoanApplications,
+};

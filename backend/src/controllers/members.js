@@ -859,7 +859,8 @@ async function updateMember(req, res) {
 async function deleteMember(req, res) {
   const { id } = req.params;
   try {
-    await db.query('DELETE FROM members WHERE id = $1', [id]);
+    const result = await db.query('DELETE FROM members WHERE id = $1 RETURNING id', [id]);
+    if (!result.rows[0]) return res.status(404).json({ error: 'Member not found' });
     res.json({ message: 'Member deleted' });
   } catch (err) {
     res.status(500).json({ error: err.message });

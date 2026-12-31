@@ -6,9 +6,11 @@ async function getTransactions(req, res) {
     const m = parseInt(month) || new Date().getMonth() + 1;
     const y = parseInt(year) || new Date().getFullYear();
 
-    // Loan active in month M/Y if:
-    //   issue_ym <= query_ym  AND  query_ym - issue_ym < months
-    // where *_ym = year*12 + month
+    // Loan is due in month M/Y if:
+    //   issue_ym < query_ym  AND  query_ym - issue_ym <= months
+    // (repayments start the month after disbursement), where *_ym = year*12 + month.
+    // date_issued is stored at 23:00 UTC on the last day of the previous month
+    // (midnight Africa/Lagos); shift it forward one hour to read the issue month.
     const result = await db.query(`
       SELECT
         m.ledger_no,
@@ -50,8 +52,8 @@ async function getTransactions(req, res) {
           ) FROM loans l
           WHERE l.member_id = m.id
             AND l.status = 'active'
-            AND (EXTRACT(YEAR FROM l.date_issued)::int * 12 + EXTRACT(MONTH FROM l.date_issued)::int) <= ($2 * 12 + $1)
-            AND ($2 * 12 + $1) < (EXTRACT(YEAR FROM l.date_issued)::int * 12 + EXTRACT(MONTH FROM l.date_issued)::int + l.months)
+            AND (EXTRACT(YEAR FROM (l.date_issued + INTERVAL '1 hour'))::int * 12 + EXTRACT(MONTH FROM (l.date_issued + INTERVAL '1 hour'))::int) < ($2 * 12 + $1)
+            AND ($2 * 12 + $1) <= (EXTRACT(YEAR FROM (l.date_issued + INTERVAL '1 hour'))::int * 12 + EXTRACT(MONTH FROM (l.date_issued + INTERVAL '1 hour'))::int + l.months)
         ), 0) AS loan_principal_due,
         -- Loan interest: calculated using diminishing balance method (total_interest_remaining / months_remaining)
         COALESCE((
@@ -64,8 +66,8 @@ async function getTransactions(req, res) {
           ) FROM loans l
           WHERE l.member_id = m.id
             AND l.status = 'active'
-            AND (EXTRACT(YEAR FROM l.date_issued)::int * 12 + EXTRACT(MONTH FROM l.date_issued)::int) <= ($2 * 12 + $1)
-            AND ($2 * 12 + $1) < (EXTRACT(YEAR FROM l.date_issued)::int * 12 + EXTRACT(MONTH FROM l.date_issued)::int + l.months)
+            AND (EXTRACT(YEAR FROM (l.date_issued + INTERVAL '1 hour'))::int * 12 + EXTRACT(MONTH FROM (l.date_issued + INTERVAL '1 hour'))::int) < ($2 * 12 + $1)
+            AND ($2 * 12 + $1) <= (EXTRACT(YEAR FROM (l.date_issued + INTERVAL '1 hour'))::int * 12 + EXTRACT(MONTH FROM (l.date_issued + INTERVAL '1 hour'))::int + l.months)
         ), 0) AS loan_interest_due
       FROM members m
       LEFT JOIN savings  s  ON s.member_id  = m.id AND s.month  = $1 AND s.year  = $2
@@ -140,8 +142,8 @@ async function getMonthlyReport(req, res) {
           ), 0) AS interest
         FROM loans l
         WHERE l.status = 'active'
-          AND (EXTRACT(YEAR FROM l.date_issued)::int * 12 + EXTRACT(MONTH FROM l.date_issued)::int) <= ($2 * 12 + $1)
-          AND ($2 * 12 + $1) < (EXTRACT(YEAR FROM l.date_issued)::int * 12 + EXTRACT(MONTH FROM l.date_issued)::int + l.months)
+          AND (EXTRACT(YEAR FROM (l.date_issued + INTERVAL '1 hour'))::int * 12 + EXTRACT(MONTH FROM (l.date_issued + INTERVAL '1 hour'))::int) < ($2 * 12 + $1)
+          AND ($2 * 12 + $1) <= (EXTRACT(YEAR FROM (l.date_issued + INTERVAL '1 hour'))::int * 12 + EXTRACT(MONTH FROM (l.date_issued + INTERVAL '1 hour'))::int + l.months)
       `, [m, y]),
       db.query(`
         SELECT COALESCE(

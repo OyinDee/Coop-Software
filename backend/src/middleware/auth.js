@@ -28,7 +28,8 @@ module.exports = function authenticate(req, res, next) {
       const allowed = (
         (req.method === 'GET' && pathname === '/api/auth/me') ||
         (req.method === 'GET' && pathname.startsWith('/api/portal/')) ||
-        (req.method === 'POST' && pathname === '/api/portal/change-password')
+        (req.method === 'PUT' && pathname === '/api/portal/bank-details') ||
+        (req.method === 'POST' && (pathname === '/api/portal/change-password' || pathname === '/api/portal/loan-applications'))
       );
       if (!allowed) {
         return res.status(403).json({ error: 'This account does not have access to this resource' });

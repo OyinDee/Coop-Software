@@ -253,19 +253,134 @@ function RepaymentModal({ loanId, onClose, onRefresh }) {
   );
 }
 
+// ── Disburse a member's loan application ─────────────────────────────────────
+function DisburseModal({ app, onClose, onDone }) {
+  const toast = useToast();
+  const now = new Date();
+  const [month, setMonth] = useState(now.getMonth() + 1);
+  const [year, setYear] = useState(now.getFullYear());
+  const [saving, setSaving] = useState(false);
+
+  const principal = parseFloat(app.amount) || 0;
+  const months = Number(app.duration_months) || 1;
+  const monthlyPrincipal = principal / months;
+  const existingMonthly = parseFloat(app.current_monthly_repayment) || 0;
+
+  const confirm = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await api.post(`/loans/applications/${app.id}/disburse`, {
+        month: Number(month),
+        year: Number(year),
+      });
+      toast(`Loan disbursed for ${app.full_name}`);
+      onDone();
+    } catch (err) {
+      toast(err.response?.data?.error || 'Could not disburse loan', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal title={`Disburse Loan — ${app.full_name}`} onClose={onClose} width={520}>
+      <form onSubmit={confirm}>
+        <div style={{
+          display: 'grid', gridTemplateColumns: 'repeat(2,1fr)', gap: 10,
+          background: 'var(--surface-alt, rgba(0,0,0,.03))', borderRadius: 6,
+          padding: '12px 14px', marginBottom: 16, border: '1px solid var(--border)',
+        }}>
+          {[
+            { label: 'Member', value: app.full_name },
+            { label: 'Ledger No', value: app.ledger_no },
+            { label: 'Amount', value: fmtNGN(principal) },
+            { label: 'Repayment Duration', value: `${months} months` },
+            { label: 'Principal / Month', value: fmtNGN(monthlyPrincipal) },
+            { label: 'Existing Monthly Repayment', value: fmtNGN(existingMonthly) },
+          ].map(({ label, value }) => (
+            <div key={label}>
+              <div style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: 1, marginBottom: 2 }}>{label.toUpperCase()}</div>
+              <div style={{ fontFamily: 'var(--mono)', fontWeight: 600, fontSize: 13 }}>{value}</div>
+            </div>
+          ))}
+        </div>
+
+        {app.purpose && (
+          <div className="info-box" style={{ marginBottom: 14, fontSize: 12 }}>
+            Purpose: <strong>{app.purpose}</strong>
+          </div>
+        )}
+
+        <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>Confirm disbursement month</div>
+        <div style={{ display: 'flex', gap: 10, marginBottom: 12 }}>
+          <div className="form-group" style={{ margin: 0, flex: 1 }}>
+            <label className="form-label" htmlFor="disburse-month">Month disbursed</label>
+            <select id="disburse-month" className="form-input" value={month} onChange={(e) => setMonth(Number(e.target.value))}>
+              {MONTHS.map((mn, i) => <option key={mn} value={i + 1}>{mn}</option>)}
+            </select>
+          </div>
+          <div className="form-group" style={{ margin: 0, flex: 1 }}>
+            <label className="form-label" htmlFor="disburse-year">Year</label>
+            <input id="disburse-year" className="form-input" type="number" min="2000" max="2100" value={year}
+              onChange={(e) => setYear(Number(e.target.value))} required />
+          </div>
+        </div>
+        <div className="info-box" style={{ marginBottom: 14, fontSize: 12 }}>
+          The loan is recorded as granted in <strong>{MONTHS[month - 1]} {year}</strong>. Repayment starts the following month, added on top of any existing loan repayment this member already makes.
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+          <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving}>Cancel</button>
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving ? 'Disbursing…' : 'Confirm & mark as disbursed'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 // ── Main Loans page ───────────────────────────────────────────────────────────
 export default function Loans() {
   const [loans, setLoans] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedLoanId, setSelectedLoanId] = useState(null);
+  const [applications, setApplications] = useState([]);
+  const [loadingApps, setLoadingApps] = useState(true);
+  const [disburseApp, setDisburseApp] = useState(null);
   const navigate = useNavigate();
+  const toast = useToast();
 
   const load = () => {
     setLoading(true);
     api.get('/loans').then((r) => setLoans(r.data.loans)).finally(() => setLoading(false));
   };
 
+  const loadApplications = () => {
+    setLoadingApps(true);
+    api.get('/loans/applications')
+      .then((r) => setApplications(r.data.applications || []))
+      .catch((err) => toast(err.response?.data?.error || 'Could not load loan applications', 'error'))
+      .finally(() => setLoadingApps(false));
+  };
+
+  const rejectApplication = async (app) => {
+    if (!window.confirm(`Reject the loan application from ${app.full_name}?`)) return;
+    try {
+      await api.post(`/loans/applications/${app.id}/reject`, {});
+      toast('Application rejected');
+      loadApplications();
+    } catch (err) {
+      toast(err.response?.data?.error || 'Could not reject application', 'error');
+    }
+  };
+
   useEffect(() => { load(); }, []);
+  useEffect(() => { loadApplications(); }, []);
+
+  const pendingApps = applications.filter((a) => a.status === 'pending');
+  const decidedApps = applications.filter((a) => a.status !== 'pending').slice(0, 8);
 
   const totals = loans.reduce((acc, l) => ({
     balance: acc.balance + loanPrincipalRemaining(l),
@@ -281,6 +396,69 @@ export default function Loans() {
           <div className="page-eyebrow">Active</div>
           <div className="page-title">Loans</div>
         </div>
+      </div>
+
+      {/* Member loan applications */}
+      <div className="card" style={{ padding: 0, overflow: 'hidden', marginBottom: 18 }}>
+        <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <div>
+            <div className="card-title" style={{ marginBottom: 2 }}>Loan applications</div>
+            <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+              {pendingApps.length} pending application{pendingApps.length === 1 ? '' : 's'} from members
+            </div>
+          </div>
+        </div>
+        {loadingApps ? (
+          <div style={{ padding: 24, textAlign: 'center', color: 'var(--muted)' }}>Loading applications…</div>
+        ) : pendingApps.length === 0 ? (
+          <div style={{ padding: 22, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}>
+            No pending loan applications.
+          </div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Member</th><th>Ledger No</th><th style={{ textAlign: 'right' }}>Amount</th>
+                  <th>Duration</th><th>Purpose</th><th>Applied</th>
+                  <th style={{ textAlign: 'right' }}>Current Monthly Repayment</th><th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {pendingApps.map((app) => (
+                  <tr key={app.id}>
+                    <td>{app.full_name}</td>
+                    <td className="td-mono td-gold">{app.ledger_no}</td>
+                    <td className="td-mono" style={{ textAlign: 'right' }}>{fmtNGN(app.amount)}</td>
+                    <td>{app.duration_months} months</td>
+                    <td style={{ fontSize: 12, color: 'var(--muted)' }}>{app.purpose || '—'}</td>
+                    <td style={{ fontSize: 12 }}>{fmtDate(app.created_at)}</td>
+                    <td className="td-mono" style={{ textAlign: 'right' }}>{fmtNGN(app.current_monthly_repayment)}</td>
+                    <td style={{ display: 'flex', gap: 6 }}>
+                      <button className="btn btn-primary btn-sm" onClick={() => setDisburseApp(app)}>
+                        Mark as disbursed
+                      </button>
+                      <button className="btn btn-ghost btn-sm" onClick={() => rejectApplication(app)}>
+                        Reject
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {decidedApps.length > 0 && (
+          <div style={{ padding: '12px 18px', borderTop: '1px solid var(--border)', fontSize: 12, color: 'var(--muted)' }}>
+            Recent decisions:{' '}
+            {decidedApps.map((app) => (
+              <span key={app.id} style={{ marginRight: 12, whiteSpace: 'nowrap' }}>
+                <strong>{app.full_name}</strong> {fmtNGN(app.amount)} · {app.status}
+                {app.disbursed_month ? ` ${MONTHS[app.disbursed_month - 1]} ${app.disbursed_year}` : ''}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="stat-grid" style={{ gridTemplateColumns: 'repeat(4,1fr)' }}>
@@ -361,6 +539,14 @@ export default function Loans() {
           loanId={selectedLoanId}
           onClose={() => setSelectedLoanId(null)}
           onRefresh={load}
+        />
+      )}
+
+      {disburseApp && (
+        <DisburseModal
+          app={disburseApp}
+          onClose={() => setDisburseApp(null)}
+          onDone={() => { setDisburseApp(null); loadApplications(); load(); }}
         />
       )}
     </Layout>

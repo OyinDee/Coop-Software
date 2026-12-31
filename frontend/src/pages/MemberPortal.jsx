@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import Layout from '../components/Layout';
 import api from '../api';
-import { fmtNGN } from '../utils/format';
+import { fmtNGN, fmtDate } from '../utils/format';
 import { useToast } from '../context/ToastContext';
 
 const CURRENT_MONTH = new Date().getMonth() + 1;
@@ -11,6 +11,18 @@ const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
+
+const LOAN_DURATIONS = [3, 6, 12, 18, 24];
+
+function applicationStatus(app) {
+  if (app.status === 'disbursed') {
+    return { label: 'Disbursed', className: 'badge-green' };
+  }
+  if (app.status === 'rejected') {
+    return { label: 'Rejected', className: 'badge-red' };
+  }
+  return { label: 'Pending', className: 'badge-amber' };
+}
 
 function transactionRows(summary) {
   if (!summary) return [];
@@ -39,6 +51,79 @@ export default function MemberPortal() {
   const [newPassword, setNewPassword] = useState('');
   const [savingPassword, setSavingPassword] = useState(false);
   const [downloading, setDownloading] = useState(false);
+
+  // Bank details
+  const [profile, setProfile] = useState(null);
+  const [fullName, setFullName] = useState('');
+  const [bank, setBank] = useState('');
+  const [accountNumber, setAccountNumber] = useState('');
+  const [savingBank, setSavingBank] = useState(false);
+
+  // Loan application
+  const [applications, setApplications] = useState([]);
+  const [appAmount, setAppAmount] = useState('');
+  const [appDuration, setAppDuration] = useState(12);
+  const [appPurpose, setAppPurpose] = useState('');
+  const [submittingApp, setSubmittingApp] = useState(false);
+
+  const loadAccountSide = async () => {
+    try {
+      const [p, a] = await Promise.all([
+        api.get('/portal/me'),
+        api.get('/portal/loan-applications'),
+      ]);
+      setProfile(p.data.member);
+      setBank(p.data.member.bank || '');
+      setAccountNumber(p.data.member.account_number || '');
+      setApplications(a.data.applications || []);
+    } catch (err) {
+      toast(err.response?.data?.error || 'Could not load your bank details', 'error');
+    }
+  };
+
+  useEffect(() => {
+    loadAccountSide();
+  }, []);
+
+  const saveBankDetails = async (e) => {
+    e.preventDefault();
+    setSavingBank(true);
+    try {
+      const r = await api.put('/portal/bank-details', {
+        full_name: fullName,
+        bank,
+        account_number: accountNumber,
+      });
+      setProfile(r.data.member);
+      setFullName('');
+      toast('Bank details updated');
+    } catch (err) {
+      toast(err.response?.data?.error || 'Could not update bank details', 'error');
+    } finally {
+      setSavingBank(false);
+    }
+  };
+
+  const applyForLoan = async (e) => {
+    e.preventDefault();
+    setSubmittingApp(true);
+    try {
+      await api.post('/portal/loan-applications', {
+        amount: Number(appAmount),
+        duration_months: Number(appDuration),
+        purpose: appPurpose,
+      });
+      setAppAmount('');
+      setAppPurpose('');
+      toast('Loan application submitted');
+      const a = await api.get('/portal/loan-applications');
+      setApplications(a.data.applications || []);
+    } catch (err) {
+      toast(err.response?.data?.error || 'Could not submit application', 'error');
+    } finally {
+      setSubmittingApp(false);
+    }
+  };
 
   const downloadPdf = async () => {
     setDownloading(true);
@@ -293,6 +378,156 @@ export default function MemberPortal() {
           </div>
         </>
       )}
+
+      {/* Apply for a loan */}
+      <div className="card" style={{ marginTop: 24 }}>
+        <div className="card-title" style={{ marginBottom: 4 }}>Apply for a loan</div>
+        <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 14 }}>
+          Enter the amount you need and choose a repayment duration. The cooperative office reviews your application and confirms the month it is disbursed.
+        </div>
+        <form onSubmit={applyForLoan} style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+          <div className="form-group" style={{ margin: 0, flex: '1 1 180px', minWidth: 160 }}>
+            <label className="form-label" htmlFor="loan-amount">Amount (₦)</label>
+            <input
+              id="loan-amount"
+              className="form-input"
+              type="number"
+              min="1"
+              step="0.01"
+              placeholder="e.g. 100000"
+              value={appAmount}
+              onChange={(e) => setAppAmount(e.target.value)}
+              required
+            />
+          </div>
+          <div className="form-group" style={{ margin: 0, flex: '1 1 150px', minWidth: 130 }}>
+            <label className="form-label" htmlFor="loan-duration">Repayment duration</label>
+            <select
+              id="loan-duration"
+              className="form-input"
+              value={appDuration}
+              onChange={(e) => setAppDuration(Number(e.target.value))}
+            >
+              {LOAN_DURATIONS.map((months) => (
+                <option key={months} value={months}>{months} months</option>
+              ))}
+            </select>
+          </div>
+          <div className="form-group" style={{ margin: 0, flex: '2 1 220px', minWidth: 180 }}>
+            <label className="form-label" htmlFor="loan-purpose">Purpose (optional)</label>
+            <input
+              id="loan-purpose"
+              className="form-input"
+              type="text"
+              placeholder="e.g. School fees"
+              maxLength={300}
+              value={appPurpose}
+              onChange={(e) => setAppPurpose(e.target.value)}
+            />
+          </div>
+          <button className="btn btn-primary" type="submit" disabled={submittingApp}>
+            {submittingApp ? 'Submitting…' : 'Submit application'}
+          </button>
+        </form>
+      </div>
+
+      {applications.length > 0 && (
+        <div className="card" style={{ padding: 0, overflow: 'hidden', marginBottom: 14 }}>
+          <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--border)' }}>
+            <div className="card-title" style={{ marginBottom: 0 }}>My loan applications</div>
+          </div>
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Date applied</th>
+                  <th style={{ textAlign: 'right' }}>Amount</th>
+                  <th>Duration</th>
+                  <th>Purpose</th>
+                  <th>Status</th>
+                  <th>Disbursed</th>
+                </tr>
+              </thead>
+              <tbody>
+                {applications.map((app) => {
+                  const st = applicationStatus(app);
+                  return (
+                    <tr key={app.id}>
+                      <td style={{ fontSize: 12 }}>{fmtDate(app.created_at)}</td>
+                      <td className="td-mono" style={{ textAlign: 'right' }}>{fmtNGN(app.amount)}</td>
+                      <td>{app.duration_months} months</td>
+                      <td style={{ fontSize: 12, color: 'var(--muted)' }}>{app.purpose || '—'}</td>
+                      <td><span className={`badge ${st.className}`}>{st.label}</span></td>
+                      <td style={{ fontSize: 12 }}>
+                        {app.disbursed_month
+                          ? `${MONTH_NAMES[app.disbursed_month - 1]} ${app.disbursed_year}`
+                          : '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Bank details */}
+      <div className="card" style={{ marginTop: 24, maxWidth: 520 }}>
+        <div className="card-title" style={{ marginBottom: 4 }}>Bank details</div>
+        <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 14 }}>
+          {profile?.bank && profile?.account_number
+            ? <>Current: <strong>{profile.bank}</strong> · <span className="td-mono">{profile.account_number}</span></>
+            : 'No bank details saved yet.'}
+        </div>
+        <form onSubmit={saveBankDetails}>
+          <div className="form-group">
+            <label className="form-label" htmlFor="bank-full-name">Full name</label>
+            <input
+              id="bank-full-name"
+              className="form-input"
+              type="text"
+              placeholder="Enter your full name as registered"
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              autoComplete="name"
+              required
+            />
+          </div>
+          <div className="form-group">
+            <label className="form-label" htmlFor="bank-name">Bank</label>
+            <input
+              id="bank-name"
+              className="form-input"
+              type="text"
+              placeholder="e.g. Guaranty Trust Bank"
+              value={bank}
+              onChange={(e) => setBank(e.target.value)}
+              autoComplete="organization"
+              required
+            />
+          </div>
+          <div className="form-group" style={{ marginBottom: 16 }}>
+            <label className="form-label" htmlFor="bank-account">Account number</label>
+            <input
+              id="bank-account"
+              className="form-input td-mono"
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]{10}"
+              maxLength={10}
+              placeholder="10-digit account number"
+              value={accountNumber}
+              onChange={(e) => setAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 10))}
+              autoComplete="off"
+              required
+            />
+          </div>
+          <button className="btn btn-primary" type="submit" disabled={savingBank}>
+            {savingBank ? 'Saving…' : 'Save bank details'}
+          </button>
+        </form>
+      </div>
     </Layout>
   );
 }

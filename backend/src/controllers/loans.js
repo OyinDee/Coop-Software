@@ -1,37 +1,7 @@
 const db = require('../db');
 const { propagateMemberBalances } = require('../utils/propagateBalances');
 const { rebuildMemberLoans } = require('../utils/loanAllocation');
-
-// Helper: recalculate loan_ledger_bal and loan_int_cf from existing monthly_trans values
-async function recalcLoanTrans(client, member_id, month, year) {
-  const res = await client.query(`
-    SELECT column_key, amount FROM monthly_trans
-    WHERE member_id=$1 AND month=$2 AND year=$3
-      AND column_key IN ('loan_bal_bf','loan_granted','loan_repayment','loan_repayment_bank',
-                         'loan_int_bf','loan_int_charged','loan_int_paid','loan_int_paid_bank')
-  `, [member_id, month, year]);
-  const v = {};
-  for (const r of res.rows) v[r.column_key] = parseFloat(r.amount) || 0;
-
-  const loanBefore  = (v.loan_bal_bf || 0) + (v.loan_granted || 0);
-  const effRepay    = Math.min(v.loan_repayment || 0, loanBefore);
-  const effRepayBnk = Math.min(v.loan_repayment_bank || 0, Math.max(0, loanBefore - effRepay));
-  const loan_ledger_bal = Math.max(0, loanBefore - effRepay - effRepayBnk);
-
-  const intBefore  = (v.loan_int_bf || 0) + (v.loan_int_charged || 0);
-  const effIntPaid = Math.min(v.loan_int_paid || 0, intBefore);
-  const effIntBnk  = Math.min(v.loan_int_paid_bank || 0, Math.max(0, intBefore - effIntPaid));
-  const loan_int_cf = Math.max(0, intBefore - effIntPaid - effIntBnk);
-
-  for (const [key, val] of [['loan_ledger_bal', loan_ledger_bal], ['loan_int_cf', loan_int_cf]]) {
-    await client.query(`
-      INSERT INTO monthly_trans (member_id, column_key, amount, month, year)
-      VALUES ($1, $2, $3, $4, $5)
-      ON CONFLICT (member_id, column_key, month, year)
-      DO UPDATE SET amount = EXCLUDED.amount, updated_at = NOW()
-    `, [member_id, key, val, month, year]);
-  }
-}
+const { recalcLoanTrans, issueLoanInTransaction } = require('../utils/loanIssuance');
 
 async function getLoans(req, res) {
   try {
@@ -103,76 +73,20 @@ async function createLoan(req, res) {
   try {
     await client.query('BEGIN');
 
-    // Fetch current interest rate from settings (default 5%)
-    const settingsRes = await client.query(
-      "SELECT value FROM app_settings WHERE key = 'loan_interest_rate'"
-    );
-    const rate = settingsRes.rows[0] ? parseFloat(settingsRes.rows[0].value) / 100 : 0.05;
-
-    let m;
-    let monthly_principal;
-
-    if (months) {
-      m = parseInt(months);
-      if (m <= 0) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ error: 'months must be greater than 0' });
-      }
-      monthly_principal = principalValue / m;
-    } else if (monthly_payment) {
-      const mp = parseFloat(monthly_payment);
-      if (mp <= 0) {
-        await client.query('ROLLBACK');
-        return res.status(400).json({ error: 'monthly_payment must be greater than 0' });
-      }
-      m = Math.ceil((principalValue * (1 + rate)) / mp);
-      monthly_principal = principalValue / m;
-    } else {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'Either months or monthly_payment required' });
-    }
-
-    const total_interest = principalValue * rate;
-    const monthly_interest = total_interest / m;
-    const issuedDate = new Date(Date.UTC(issuedYear, issuedMonth - 1, 1));
-
-    const result = await client.query(`
-      INSERT INTO loans (member_id, principal, months, remaining_balance, monthly_principal, total_interest, monthly_interest, interest_paid, months_paid, months_remaining, interest_rate, status, date_issued)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,0,0,$3,$8,'active',$9)
-      RETURNING *
-    `, [member_id, principalValue, m, principalValue, monthly_principal, total_interest, monthly_interest, rate, issuedDate]);
-
-    // Set loan_granted for the issued month (additive — support multiple loans in one month)
-    await client.query(`
-      INSERT INTO monthly_trans (member_id, column_key, amount, month, year)
-      VALUES ($1, 'loan_granted', $2, $3, $4)
-      ON CONFLICT (member_id, column_key, month, year)
-      DO UPDATE SET amount = monthly_trans.amount + EXCLUDED.amount, updated_at = NOW()
-    `, [member_id, principalValue, issuedMonth, issuedYear]);
-
-    // Set loan_int_charged for the issued month (flat-rate: full interest charged at inception)
-    await client.query(`
-      INSERT INTO monthly_trans (member_id, column_key, amount, month, year)
-      VALUES ($1, 'loan_int_charged', $2, $3, $4)
-      ON CONFLICT (member_id, column_key, month, year)
-      DO UPDATE SET amount = monthly_trans.amount + EXCLUDED.amount, updated_at = NOW()
-    `, [member_id, total_interest, issuedMonth, issuedYear]);
-
-    // Recalculate loan_ledger_bal and loan_int_cf for the issued month
-    await recalcLoanTrans(client, member_id, issuedMonth, issuedYear);
-
-    // Propagate running balances forward from the issued month through all subsequent months
-    await propagateMemberBalances(client, member_id, issuedMonth, issuedYear);
-
-    // Re-derive every loan from the ledger so a backdated issue lands on the
-    // right months and existing repayments are not left on the wrong loan.
-    await rebuildMemberLoans(client, member_id);
+    const loan = await issueLoanInTransaction(client, {
+      memberId: member_id,
+      principal: principalValue,
+      months,
+      monthlyPayment: monthly_payment,
+      issuedMonth,
+      issuedYear,
+    });
 
     await client.query('COMMIT');
-    res.status(201).json({ loan: result.rows[0] });
+    res.status(201).json({ loan });
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
   } finally {
     client.release();
   }
@@ -276,8 +190,12 @@ async function addRepayment(req, res) {
       return res.status(400).json({ error: 'Invalid repayment month/year' });
     }
 
-    // FIX #3: Use consistent UTC timezone for date calculations
-    const issuedDate = loan.date_issued ? new Date(loan.date_issued) : new Date();
+    // date_issued is stored at 23:00 UTC on the last day of the previous month
+    // (midnight Africa/Lagos); shift forward one hour before reading the month,
+    // otherwise the first allowed repayment lands a month too early.
+    const issuedDate = loan.date_issued
+      ? new Date(new Date(loan.date_issued).getTime() + 60 * 60 * 1000)
+      : new Date();
     const issuedMonth = issuedDate.getUTCMonth() + 1;
     const issuedYear = issuedDate.getUTCFullYear();
     
@@ -408,4 +326,102 @@ async function getRepayments(req, res) {
   }
 }
 
-module.exports = { getLoans, getMemberLoans, createLoan, updateLoan, deleteLoan, addRepayment, getRepayments };
+// ── Member loan applications (admin side) ────────────────────────────────────
+
+async function getLoanApplications(req, res) {
+  try {
+    const result = await db.query(`
+      SELECT a.*, m.full_name, m.ledger_no, m.staff_no,
+        COALESCE((
+          SELECT SUM(l.monthly_principal + l.monthly_interest)
+          FROM loans l
+          WHERE l.member_id = a.member_id AND l.status = 'active'
+        ), 0) AS current_monthly_repayment
+      FROM loan_applications a
+      JOIN members m ON m.id = a.member_id
+      ORDER BY CASE WHEN a.status = 'pending' THEN 0 ELSE 1 END, a.created_at DESC, a.id DESC
+    `);
+    res.json({ applications: result.rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+async function disburseLoanApplication(req, res) {
+  const { id } = req.params;
+  const body = req.body || {};
+  const now = new Date();
+  const issuedMonth = body.month === undefined || body.month === '' ? now.getMonth() + 1 : Number(body.month);
+  const issuedYear = body.year === undefined || body.year === '' ? now.getFullYear() : Number(body.year);
+
+  if (!Number.isInteger(issuedMonth) || issuedMonth < 1 || issuedMonth > 12) {
+    return res.status(400).json({ error: 'Disbursement month must be between 1 and 12' });
+  }
+  if (!Number.isInteger(issuedYear) || issuedYear < 2000 || issuedYear > 9999) {
+    return res.status(400).json({ error: 'Disbursement year must be a valid 4-digit year' });
+  }
+
+  const client = await db.getClient();
+  try {
+    await client.query('BEGIN');
+    const appRes = await client.query('SELECT * FROM loan_applications WHERE id=$1 FOR UPDATE', [id]);
+    const app = appRes.rows[0];
+    if (!app) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Application not found' });
+    }
+    if (app.status !== 'pending') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ error: `This application has already been ${app.status}` });
+    }
+
+    const loan = await issueLoanInTransaction(client, {
+      memberId: app.member_id,
+      principal: parseFloat(app.amount),
+      months: app.duration_months,
+      issuedMonth,
+      issuedYear,
+    });
+
+    const updated = await client.query(`
+      UPDATE loan_applications
+      SET status='disbursed', loan_id=$1, disbursed_month=$2, disbursed_year=$3,
+          reviewed_by=$4, reviewed_at=NOW(), updated_at=NOW()
+      WHERE id=$5
+      RETURNING *
+    `, [loan.id, issuedMonth, issuedYear, req.admin.username || 'admin', id]);
+
+    await client.query('COMMIT');
+    res.json({ application: updated.rows[0], loan });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(err.status || 500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+}
+
+async function rejectLoanApplication(req, res) {
+  const { id } = req.params;
+  try {
+    const result = await db.query(`
+      UPDATE loan_applications
+      SET status='rejected', reviewed_by=$1, reviewed_at=NOW(), updated_at=NOW()
+      WHERE id=$2 AND status='pending'
+      RETURNING *
+    `, [req.admin.username || 'admin', id]);
+    if (!result.rows[0]) {
+      const exists = await db.query('SELECT status FROM loan_applications WHERE id=$1', [id]);
+      if (!exists.rows[0]) return res.status(404).json({ error: 'Application not found' });
+      return res.status(409).json({ error: `This application has already been ${exists.rows[0].status}` });
+    }
+    res.json({ application: result.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+}
+
+module.exports = {
+  getLoans, getMemberLoans, createLoan, updateLoan, deleteLoan, addRepayment, getRepayments,
+  getLoanApplications, disburseLoanApplication, rejectLoanApplication,
+};

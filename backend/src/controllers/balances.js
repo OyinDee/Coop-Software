@@ -118,7 +118,7 @@ async function getBalances(req, res) {
               AND mt.column_key = 'loan_ledger_bal' LIMIT 1
           ), 0) > 0
           THEN COALESCE((
-            SELECT GREATEST(0, l.months - (($2 * 12 + $1) - (EXTRACT(YEAR FROM l.date_issued)::int * 12 + EXTRACT(MONTH FROM l.date_issued)::int)))::int
+            SELECT GREATEST(0, l.months - (($2 * 12 + $1) - (EXTRACT(YEAR FROM (l.date_issued + INTERVAL '1 hour'))::int * 12 + EXTRACT(MONTH FROM (l.date_issued + INTERVAL '1 hour'))::int)))::int
             FROM loans l
             WHERE l.member_id = m.id AND l.status = 'active'
             ORDER BY l.date_issued DESC LIMIT 1

@@ -1052,6 +1052,27 @@ async function generateNextMonth(req, res) {
       };
     }
 
+    // A loan disbursed in the source month starts repayment the next month.
+    // Its monthly instalment is added on top of the member's standing loan
+    // repayment so the existing loan and the new loan are collected together
+    // when the admin carries the month over.
+    const newLoansRes = await db.query(`
+      SELECT member_id,
+             COALESCE(SUM(monthly_principal), 0) AS principal,
+             COALESCE(SUM(monthly_interest), 0) AS interest
+      FROM loans
+      WHERE EXTRACT(MONTH FROM (date_issued + INTERVAL '1 hour')) = $1
+        AND EXTRACT(YEAR FROM (date_issued + INTERVAL '1 hour')) = $2
+      GROUP BY member_id
+    `, [srcMonth, srcYear]);
+    const newLoanDeductions = {};
+    for (const r of newLoansRes.rows) {
+      newLoanDeductions[r.member_id] = {
+        principal: parseFloat(r.principal) || 0,
+        interest: parseFloat(r.interest) || 0,
+      };
+    }
+
     const identRes = await db.query('SELECT id, ledger_no, full_name FROM members');
     const identity = {};
     for (const r of identRes.rows) identity[r.id] = r;
@@ -1117,6 +1138,13 @@ async function generateNextMonth(req, res) {
           other_charges:        0,
         };
 
+        // Add the monthly instalment of any loan disbursed in the source month.
+        const addedLoan = newLoanDeductions[memberId];
+        if (addedLoan) {
+          v.loan_repayment = Math.round((v.loan_repayment + addedLoan.principal) * 100) / 100;
+          v.loan_int_paid = Math.round((v.loan_int_paid + addedLoan.interest) * 100) / 100;
+        }
+
         // Keep manual activity already recorded in the target month. A value is
         // kept only when it is non-zero and differs from the carried figure, so
         // stale zeros left by an old edit cannot wipe a carried balance.
@@ -1124,6 +1152,10 @@ async function generateNextMonth(req, res) {
           const ex = existingTarget[memberId];
           for (const key of MERGE_PRESERVE_KEYS) {
             if (ex[key] === undefined) continue;
+            // The old auto-carried loan line (without the new loan's instalment)
+            // is not a manual override, so let the recomputed value replace it.
+            if ((key === 'loan_repayment' || key === 'loan_int_paid')
+                && Math.abs(ex[key] - g(prev, key)) <= 0.005) continue;
             if (Math.abs(ex[key]) > 0.005 && Math.abs(ex[key] - (v[key] || 0)) > 0.005) {
               v[key] = ex[key];
               manualEntriesPreserved++;
